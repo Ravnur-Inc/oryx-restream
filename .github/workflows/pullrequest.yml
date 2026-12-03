@@ -43,8 +43,8 @@ jobs:
         uses: actions/checkout@v3
       - name: Download test file
         run: |
-          curl --location --output test/source.200kbps.768x320.flv \
-            https://github.com/ossrs/srs/raw/develop/trunk/doc/source.200kbps.768x320.flv
+          curl --fail --location --output test/source.200kbps.768x320.flv \
+            https://github.com/ossrs/srs/raw/develop/doc/source.flv
       - name: Setup the npm node
         uses: actions/setup-node@v4
         with:
@@ -98,8 +98,8 @@ jobs:
         uses: actions/checkout@v3
       - name: Download test file
         run: |
-          curl --location --output test/source.200kbps.768x320.flv \
-            https://github.com/ossrs/srs/raw/develop/trunk/doc/source.200kbps.768x320.flv
+          curl --fail --location --output test/source.200kbps.768x320.flv \
+            https://github.com/ossrs/srs/raw/develop/doc/source.flv
       - name: Install tools
         run: |
           docker run --rm -v /usr/bin:/g ossrs/srs:tools \
