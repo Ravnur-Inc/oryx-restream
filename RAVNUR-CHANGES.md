@@ -1291,3 +1291,114 @@ configuration — `~/.oryx-env`" section; Entra/Google sections no longer teach 
 `docs-site/administration.md`.
 
 `bash -n deploy/azure-vm/setup.sh` clean. No Go changes.
+
+### 2026-12-03 — Security: harden TLS on the mgmt HTTPS listener (Aikido finding) + Go 1.21 → 1.27
+
+**Finding (Aikido).** `mecknc.restreamer.ravnur.com:443` (host 443 → container 2443)
+accepted TLS 1.0 and TLS 1.1 (`ECDHE-ECDSA-AES128-SHA`). Required: reject SSL 3.0,
+TLS 1.0 and TLS 1.1; allow TLS 1.2 with secure suites, and TLS 1.3. Affected image
+`ghcr.io/ravnur-inc/oryx-restream:6.0.0` (commit `446bca33`, built 2026-08-17).
+
+**Root cause.** The only TLS termination point is the `platform` HTTPS server
+(`platform/service.go`, `HTTPS_LISTEN`=2443). SRS has no TLS listener and nginx
+isn't run. That server's `tls.Config` set only `GetCertificate`: no `MinVersion` and
+no `CipherSuites`, so the policy came entirely from Go's defaults, which depend on
+the compiler version.
+- The shipped binary was built with **Go 1.21.13**. Confirmed by unpacking the
+  UPX-compressed `/usr/local/oryx/platform/platform` from the 6.0.0 image and running
+  `go version -m`. UPX is why basic diagnostics couldn't read the Go version. The Go
+  comes from the `ossrs/srs:ubuntu20` build base, not from anything pinned in this
+  repo. Go 1.21 servers default to a TLS 1.0 minimum and enable ECDHE-CBC-SHA1,
+  static-RSA and 3DES suites. Go 1.21 has been EOL since August 2024.
+- A compiler upgrade **alone would not have fixed it**. Verified: the old config
+  built with Go 1.27.4 rejects TLS 1.0/1.1, but it still accepts
+  `TLS_ECDHE_*_WITH_AES_{128,256}_CBC_SHA` on TLS 1.2. An explicit suite list is
+  required.
+
+**Changed.**
+- **platform/tls.go (new):** `newHTTPSTLSConfig` sets `MinVersion: tls.VersionTLS12`
+  and an AEAD-only TLS 1.2 allow-list: ECDHE-{ECDSA,RSA} with AES-128-GCM,
+  AES-256-GCM and ChaCha20-Poly1305. `MaxVersion` is unset, so TLS 1.3 is enabled
+  with Go's fixed suites. `newHTTPSServer` builds the mgmt HTTPS `http.Server` from
+  it.
+- **platform/service.go:** the HTTPS listener uses `newHTTPSServer(...)` instead of
+  an inline `tls.Config` (and the now-unused `crypto/tls` import was dropped). The
+  HTTP listeners (2022, `PLATFORM_LISTEN`) are unchanged.
+- **Dockerfile:** new `golang:1.27.4` stage that replaces the base image's
+  `/usr/local/go` (1.21.13) in the build stage, with `GOTOOLCHAIN=local`. After
+  `make`, the build runs `go test -run TestHTTPSTLS`, so an image can't be built
+  if the TLS policy regresses.
+- **.github/workflows/pullrequest.yml:** `setup-go` pinned to `1.27.4` (was
+  `>=1.16.0`, i.e. whatever the runner had cached). Added a named step,
+  "TLS security regression tests (HTTPS listener)". The tests also run via the
+  existing `make test`.
+- **deploy/azure-vm/README.md:** "TLS policy" subsection with the production
+  OpenSSL/sslscan verification procedure, plus a maintenance bullet on bumping the
+  pinned Go toolchain.
+
+**Certificate handling: unaffected.** Self-signed generation, certbot renewal (files
+dropped into `config/nginx.{key,crt}`) and manual placement all go through
+`CertManager.reloadCertificateFile`. That method swaps only the `*tls.Certificate`
+returned by `GetCertificate`. The config is built once and never replaced, and
+nothing uses `GetConfigForClient`. RSA and ECDSA certificates are both covered by
+the suite list.
+
+**Out of scope (unchanged):** outbound TLS clients in `callback.go` (user-configured
+callback URLs; `InsecureSkipVerify` previously dismissed as intentional) and
+`email.go` (already `MinVersion` TLS 1.2). RTMP/SRT/SRS config, ports and the
+`go 1.18` directive in `platform/go.mod` are also unchanged. Bumping the directive
+would change other GODEBUG defaults and loop-variable semantics, so it should be a
+separate change.
+
+**Tests — platform/tls_test.go (new, 9 tests, RSA + ECDSA certs).** They drive the
+real `newHTTPSServer` through `ServeTLS` with real TCP handshakes. Every negative
+case is paired with a positive control: the same client config must succeed against
+a permissive server, so a rejection can't pass just because the client didn't
+offer the protocol or suite. Rejections must also be server-sent alerts.
+- TLS 1.0 / 1.1 rejected (`protocol version not supported`). The control negotiated
+  `ECDHE-ECDSA-AES128-SHA`, the exact production finding.
+- Raw SSL 3.0 ClientHello gets a `protocol_version` alert. Go clients can't speak
+  SSL 3.0, so the bytes are hand-written.
+- TLS 1.2 and TLS 1.3 accepted. Each approved AES-GCM and ChaCha20-Poly1305 suite
+  negotiates individually.
+- ECDHE CBC-SHA1 / CBC-SHA256 and static-RSA (GCM and CBC) suites rejected.
+- In-process sslscan: every TLS 1.2 suite Go implements (including RC4/3DES) is
+  tried one at a time, and exactly the approved suites for the cert type succeed.
+- HTTPS GET over TLS 1.2 and 1.3 returns 200.
+- Certificate hot-reload: ECDSA → RSA via `reloadCertificateFile` on a running
+  server. The new cert is served and the policy still holds.
+
+**Verification (local, 2026-12-03):**
+- `gofmt` clean on changed files. `go build` OK on Go 1.27.4 and 1.21.13.
+- `go test ./...` (platform) PASS on Go 1.27.4 and on 1.21.13. TLS tests also pass
+  with `-race`.
+- Mutation check: with the old config, the new tests FAIL on Go 1.21.13 (TLS 1.0/1.1,
+  CBC-SHA1 and static-RSA accepted). On Go 1.27.4 they still FAIL on CBC-SHA1.
+- `go vet`: only the existing `lostcancel` warnings (`service.go` `Run`,
+  `test/main_test.go`). No new findings. `releases`/`test` modules build.
+- Docker image built locally. The in-build TLS gate passed on Go 1.27.4. An isolated
+  container (own network and volume, no host ports) was tested next to the
+  unmodified 6.0.0 image, using Ubuntu 24.04's OpenSSL 3.0.13 and sslscan:
+  - 6.0.0: TLS 1.0/1.1 **enabled**. TLS 1.2 includes `ECDHE-ECDSA-AES{128,256}-SHA`.
+    This reproduces the Aikido finding.
+  - Fixed image: TLS 1.0/1.1 → `alert protocol version` (70). sslscan shows SSLv2,
+    SSLv3, TLSv1.0 and TLSv1.1 disabled. TLS 1.2 = `ECDHE-ECDSA-AES128-GCM-SHA256`,
+    `ECDHE-ECDSA-AES256-GCM-SHA384`, `ECDHE-ECDSA-CHACHA20-POLY1305` only. TLS 1.3 =
+    the three AEAD suites.
+  - Container starts normally (SRS up, self-signed ECDSA cert created and loaded,
+    forward worker running). `/mgmt/` and `/terraform/v1/host/versions` return 200
+    over HTTPS (HTTP/2 on TLS 1.3) and over HTTP :2022. An unauthenticated mgmt API
+    call is still rejected. RTMP :1935 is listening.
+  - Not verified locally: end-to-end SRT/RTMP ingest → FFmpeg → YouTube restream,
+    Entra/Google sign-in, and certbot renewal on the real host. None of these code
+    paths changed.
+
+**Rollback.** Redeploy the previous image (`TAG=6.0.0 ./deploy/azure-vm/setup.sh`).
+No data or config migration is involved, but this reopens the finding. Clients that
+only support TLS 1.0/1.1 (IE ≤ 10, Android ≤ 4.3, very old embedded agents) can't
+reach the mgmt UI/API after this change. Encoders aren't affected: SRT/RTMP don't
+use TLS.
+
+**Release.** Publish as a new immutable tag (e.g. `v6.0.1`). Deploy with
+`TAG=6.0.1` rather than `latest`, run the verification in `deploy/azure-vm/README.md`
+→ "TLS policy", then re-run the Aikido scan.

@@ -55,12 +55,16 @@ jobs:
       - name: Setup the Go
         uses: actions/setup-go@v3
         with:
-          go-version: '>=1.16.0'
+          # Keep in sync with the golang stage in the Dockerfile.
+          go-version: '1.27.4'
       - name: Install tools
         run: |
           docker run --rm -v /usr/bin:/g ossrs/srs:tools \
             cp /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /g/
           ffmpeg -version
+      - name: TLS security regression tests (HTTPS listener)
+        run: |
+          cd platform && go test -mod=vendor -count=1 -v -run 'TestHTTPSTLS' .
       - name: Test by jest and Go
         run: |
           make -j && make test -j

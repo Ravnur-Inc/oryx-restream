@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"github.com/joho/godotenv"
@@ -171,15 +170,8 @@ func (v *httpService) Run(ctx context.Context) error {
 		}
 		logger.Tf(ctx, "HTTPS listen at %v", addr)
 
-		server := &http.Server{
-			Addr:    addr,
-			Handler: handler,
-			TLSConfig: &tls.Config{
-				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-					return certManager.httpsCertificate, nil
-				},
-			},
-		}
+		// Hardened TLS policy (TLS 1.2+, AEAD-only suites), see tls.go.
+		server := newHTTPSServer(addr, handler, certManager)
 		v.servers = append(v.servers, server)
 
 		wg.Add(1)

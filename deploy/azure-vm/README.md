@@ -304,6 +304,55 @@ Manual alternatives:
 - Terminate TLS in front of the VM with **Azure Application Gateway** / a reverse
   proxy that forwards to the VM's `:443` (HTTPS) or `:2022` (HTTP).
 
+### TLS policy (mgmt HTTPS, host 443 → container 2443)
+TLS is terminated by the Oryx `platform` process itself (no nginx). In releases
+after 6.0.0 the policy is set explicitly in `platform/tls.go`, so it does not depend
+on the Go version or Go's defaults:
+
+| Protocol | Status |
+|---|---|
+| SSL 2.0 / SSL 3.0 / TLS 1.0 / TLS 1.1 | rejected |
+| TLS 1.2 | ECDHE + AEAD only: AES-128/256-GCM, ChaCha20-Poly1305 (ECDSA and RSA certs) |
+| TLS 1.3 | enabled (Go's fixed AEAD suite set) |
+
+CBC, SHA-1 MAC, static-RSA key exchange, RC4 and 3DES suites are all refused. The
+policy applies to every certificate (self-signed, certbot-renewed, or manually
+placed) because a cert reload only swaps the certificate, never the policy. Very old
+clients that only speak TLS 1.0/1.1 (e.g. IE10 on Windows 7, Android ≤ 4.3) can no
+longer open the mgmt UI. RTMP and SRT ingest don't use TLS and are unaffected.
+
+**Verify a deployment** (on the VM, after the container is up):
+```bash
+for v in tls1 tls1_1 tls1_2 tls1_3; do
+  echo "Testing $v"
+  openssl s_client \
+    -connect 127.0.0.1:443 \
+    -servername mecknc.restreamer.ravnur.com \
+    -$v \
+    -cipher 'DEFAULT:@SECLEVEL=0' \
+    -brief </dev/null 2>&1
+done
+```
+Expected: `tls1` and `tls1_1` fail with `tlsv1 alert protocol version` (alert 70).
+`tls1_2` shows `Protocol version: TLSv1.2` with an `ECDHE-…-GCM-…` or
+`…-CHACHA20-POLY1305` cipher. `tls1_3` shows `Protocol version: TLSv1.3`.
+(`@SECLEVEL=0` makes OpenSSL 3 *offer* TLS 1.0/1.1, so the rejection comes from the
+server.)
+
+Full cipher enumeration (`sudo apt-get install -y sslscan`):
+```bash
+sslscan --sni-name=mecknc.restreamer.ravnur.com 127.0.0.1:443   # on the VM
+sslscan mecknc.restreamer.ravnur.com:443                         # public endpoint
+```
+Expected: SSLv2, SSLv3, TLSv1.0 and TLSv1.1 `disabled`. TLSv1.2 lists only
+`ECDHE-ECDSA-AES128-GCM-SHA256`, `ECDHE-ECDSA-AES256-GCM-SHA384` and
+`ECDHE-ECDSA-CHACHA20-POLY1305` with an ECDSA cert (the `ECDHE-RSA-` equivalents with
+an RSA cert). TLSv1.3 lists `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384` and
+`TLS_CHACHA20_POLY1305_SHA256`.
+
+The same policy is enforced in CI and in every image build by the
+`TestHTTPSTLS_*` tests in `platform/tls_test.go`.
+
 ## Notes
 - Config, redis state, and the mgmt password persist in `~/oryx-data`.
 - `docker logs -f oryx` to watch it; a healthy idle log shows SRS up and
@@ -328,4 +377,8 @@ Still on you, periodically:
 - **Security updates**: even with no feature changes, re-run `setup.sh` every few
   months to pull the latest published image (rebuilt in CI on a fresh base image +
   current FFmpeg), draining CVE drift on the public ingest ports.
+- **Go toolchain**: the platform is compiled with the Go version pinned in the
+  `Dockerfile` (`golang:` stage) and `.github/workflows/pullrequest.yml`. Go supports
+  each release only until two newer majors ship (about a year), so bump both
+  together when Go publishes security patches (https://go.dev/doc/devel/release).
 - Watch disk/CPU/memory — see monitoring options if you want alerting.
