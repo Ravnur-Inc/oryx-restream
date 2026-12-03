@@ -1497,3 +1497,36 @@ postcss and vitest now point at the patched versions.
   route: ingest, channels, destinations, users, system, `monitor/:name`,
   forbidden, and the unknown-route fallback. URLs, visible text and navigation
   were identical apart from the live CPU-load reading. 0 page or console errors.
+
+**Released:** v6.0.2 (`ghcr.io/ravnur-inc/oryx-restream:6.0.2`, with #88). Open
+Dependabot alerts after merge: 0.
+
+### 2026-12-03 — Dependabot PR backlog cleared + grouped Dependabot config
+
+**Backlog.** 13 Dependabot PRs (#69–#86) had accumulated since 2026-06, one per
+package. After #89 none was mergeable:
+- **#70, #71, #75, #76, #78, #81, #83, #84, #85, #86** targeted versions at or below
+  what `main` now has. Closed as superseded by #89.
+- **#72** (`shell-quote`) was obsolete: #89 removed the package. Closed.
+- **#82** (`mkdocs-material` 9.7.7) was superseded: `main` has 9.8.2. Closed.
+- **#69** (vite 6 → 8, @vitejs/plugin-react 4 → 6) is a two-major toolchain
+  upgrade, not a security fix: no open alert depends on it, and vite 6.x is still
+  patched. It also conflicted with `main`. Closed as deferred and tracked in #90 as
+  a planned upgrade.
+
+**Added — .github/dependabot.yml** (the repo previously had none, so only per-package
+security PRs were raised):
+- `npm` (`/ui`) and `gomod` (`/platform`, `vendor: true` because dependencies are
+  vendored): weekly. One grouped PR for minor/patch version updates and one
+  grouped PR for security updates. Major bumps are ignored for version updates;
+  they're done as planned upgrades.
+- `docker` (`/`): weekly, grouped, majors ignored. Mainly for the pinned
+  `golang:X.Y.Z` toolchain stage. When it bumps Go, update `go-version` in
+  `.github/workflows/pullrequest.yml` to match (Dependabot doesn't edit that).
+  Every `FROM` uses the `${ARCH}` build-arg prefix, so whether Dependabot can
+  resolve these images is confirmed by its first run (see below).
+- `pip` (`/docs-site`) and `github-actions` (`/`): monthly, grouped. Action majors
+  are included because they're mostly runtime bumps.
+
+**Verification:** the config validates against the SchemaStore `dependabot-2.0`
+JSON schema.
