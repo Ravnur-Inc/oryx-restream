@@ -1,0 +1,86 @@
+# Dependabot configuration.
+#
+# Goal: one grouped, reviewable PR per ecosystem per week instead of a pile of
+# single-package PRs (13 had accumulated by 2026-12, all superseded by #89).
+#
+# - Minor and patch updates are grouped. Major version bumps are ignored here and
+#   done as planned upgrades with their own testing (e.g. #90, vite 6 -> 8).
+# - Security updates are grouped the same way. Dependabot still raises them even
+#   for majors when that's the only fix, so an alert never goes unaddressed.
+#   (Security-update PRs are enabled in repo Settings -> Code security.)
+version: 2
+updates:
+  # Management UI (React/Vite). Shipped in the image.
+  - package-ecosystem: npm
+    directory: /ui
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      ui-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+      ui-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # Platform Go module. Dependencies are vendored (platform/vendor), so
+  # Dependabot must update vendor/ in the same PR.
+  - package-ecosystem: gomod
+    directory: /platform
+    vendor: true
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      go-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+      go-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # Dockerfile base images, chiefly the pinned golang:X.Y.Z toolchain stage.
+  # When it bumps golang, also update go-version in .github/workflows/pullrequest.yml
+  # (Dependabot doesn't touch that) so CI and the image use the same compiler.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      docker-images:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # Docs site (MkDocs Material), published to GitHub Pages.
+  - package-ecosystem: pip
+    directory: /docs-site
+    schedule:
+      interval: monthly
+    groups:
+      docs:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # GitHub Actions used by the workflows. Majors are included: action majors are
+  # usually runtime bumps (e.g. Node 20 -> 24) and are low risk to adopt together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
