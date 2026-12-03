@@ -27,20 +27,36 @@ disk. Re-run it any time to update to the latest published release.
 Either way the script keeps a small repo clone at `~/oryx-restream` (it doesn't
 build from it in pull mode), so the helper scripts (`nsg-rules.sh`,
 `certbot-setup.sh`) are on the VM and you can re-run the installer from there:
-`cd ~/oryx-restream && ./deploy/azure-vm/setup.sh`.
+`cd ~/oryx-restream && ./deploy/azure-vm/setup.sh`. When run from the clone, the
+script first **fast-forwards it to `origin/main`** (only if it's clean and on
+`main` — local changes are never discarded; otherwise it warns how far behind it
+is). If that update changed `setup.sh` itself, it restarts with the new version.
 
 Options (env vars):
 
 ```bash
-TAG=v3.5.2 ./deploy/azure-vm/setup.sh    # pin a specific version
+TAG=6.0.1 ./deploy/azure-vm/setup.sh     # pin a release (recommended for production)
 BUILD=1   ./deploy/azure-vm/setup.sh     # build locally from this checkout instead of pulling
 ```
 
-If the GHCR package is **private**, an anonymous pull fails and the script
-**automatically falls back to a local build**. To pull instead, either
-`docker login ghcr.io` (with a PAT that has `read:packages`) once, or make the
-package public: GitHub org → **Packages → oryx-restream → Package settings →
-Change visibility → Public**.
+Image tags have no leading `v` (git tag `v6.0.1` → image `6.0.1`); the script
+strips one if you include it. Variables given on the command line override the
+same variables in `~/.oryx-env`.
+
+**If the pull fails:**
+- With a **pinned `TAG`**, the script stops with an error and leaves the running
+  container alone — a local build would not be that version.
+- With `TAG=latest` (the default), it warns loudly and falls back to a **local
+  build** of the clone, and the summary line says `local build of <commit>`.
+- A local build (fallback or `BUILD=1`) is refused if the clone couldn't be brought
+  up to date; `ALLOW_STALE_BUILD=1` overrides that.
+
+The package is public, so no login is needed. A pull that fails with **`denied`**
+usually means a **stale `ghcr.io` login** on the host: run `docker logout ghcr.io`
+and re-run.
+
+Check what's actually running after a deploy:
+`docker inspect oryx --format '{{.Config.Image}}'`.
 
 If you hit `permission denied … docker.sock`, add yourself to the docker group
 once: `sudo usermod -aG docker $USER && newgrp docker` (or the script falls back
@@ -358,7 +374,7 @@ The same policy is enforced in CI and in every image build by the
 - `docker logs -f oryx` to watch it; a healthy idle log shows SRS up and
   `forward start to run tasks`.
 - Re-run `setup.sh` any time to pull the latest published image and recreate the
-  container (it also prunes old images/cache). Use `TAG=vX.Y.Z` to pin a version
+  container (it also prunes old images/cache). Use `TAG=X.Y.Z` to pin a version
   or `BUILD=1` to build locally.
 
 ## Ongoing maintenance
