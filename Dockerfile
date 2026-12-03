@@ -1,6 +1,10 @@
 ARG ARCH
 
 FROM ${ARCH}node:22 AS node
+# Go toolchain for the platform binary. The ossrs/srs:ubuntu20 build base ships
+# Go 1.21.13 (EOL Aug 2024, no further security fixes), so we override it with a
+# pinned, supported release. Bump this tag when Go publishes security patches.
+FROM ${ARCH}golang:1.27.4 AS golang
 FROM ${ARCH}ossrs/srs:5 AS srs
 
 RUN mv /usr/local/srs/objs/ffmpeg/bin/ffmpeg /usr/local/bin/ffmpeg && \
@@ -22,6 +26,12 @@ COPY --from=node /usr/local/bin /usr/local/bin
 COPY --from=node /usr/local/lib /usr/local/lib
 # For SRS server, always use the latest release version.
 COPY --from=srs /usr/local/srs /usr/local/srs
+# Replace the base image's Go 1.21 with the pinned toolchain (same GOROOT, which
+# is already on PATH). GOTOOLCHAIN=local stops go from fetching another version.
+RUN rm -rf /usr/local/go
+COPY --from=golang /usr/local/go /usr/local/go
+ENV GOTOOLCHAIN=local
+RUN go version
 
 ADD releases /g/releases
 ADD mgmt /g/mgmt
@@ -40,6 +50,10 @@ WORKDIR /g
 # We define SRS_NO_LINT to disable the lint check.
 RUN export SRS_NO_LINT=1 && \
     make clean && make -j ${MAKEARGS} && make install
+
+# Security gate: the HTTPS listener's TLS policy (TLS 1.2+, AEAD-only suites) is
+# verified with real handshakes using the exact compiler that built this image.
+RUN cd /g/platform && go test -mod=vendor -count=1 -run 'TestHTTPSTLS' .
 
 # Use UPX to compress the binary.
 # https://serverfault.com/questions/949991/how-to-install-tzdata-on-a-ubuntu-docker-image
