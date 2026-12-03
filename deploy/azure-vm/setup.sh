@@ -9,24 +9,39 @@
 # to pull the latest published image and recreate the container.
 #
 # By default it PULLS the published image from GHCR (fast, no local build churn)
-# and prunes old images/cache afterwards. Set BUILD=1 to build locally from this
-# checkout instead (also the automatic fallback if the pull fails, e.g. a private
-# GHCR package — run `docker login ghcr.io` or make the package public to pull).
+# and prunes old images/cache afterwards. Set BUILD=1 to build locally from the
+# checkout instead. If pulling `latest` fails it falls back to a local build (with a
+# loud warning); a pinned TAG never falls back, because a local build would not be
+# that version. The checkout is fast-forwarded to origin/$BRANCH first, so a local
+# build never silently compiles stale code.
 #
 # Usage:
 #   # fresh box, pull the published image (no clone needed):
 #   curl -fsSL https://raw.githubusercontent.com/Ravnur-Inc/oryx-restream/main/deploy/azure-vm/setup.sh | bash
-#   # pin a version:        TAG=v3.5.2 ./deploy/azure-vm/setup.sh
+#   # pin a version:        TAG=6.0.1 ./deploy/azure-vm/setup.sh   (a leading "v" is accepted)
 #   # build locally:        BUILD=1 ./deploy/azure-vm/setup.sh
 #
-# Env overrides: REPO_URL, BRANCH, SRC_DIR, IMAGE, TAG, BUILD, NAME, DATA_DIR
+# Env overrides: REPO_URL, BRANCH, SRC_DIR, IMAGE, TAG, BUILD, NAME, DATA_DIR,
+# ALLOW_STALE_BUILD (1 = build even if the checkout could not be brought up to date)
 set -euo pipefail
+
+# Run from a private copy of this script. The source update below can rewrite this
+# very file (git fast-forward / reset), and bash reads scripts incrementally, so an
+# in-place edit could corrupt the rest of the run. (Skipped for `curl | bash`.)
+if [ -z "${ORYX_SETUP_COPY:-}" ] && [ -f "${BASH_SOURCE[0]:-}" ]; then
+  ORYX_SETUP_COPY="$(mktemp)"
+  cp "${BASH_SOURCE[0]}" "$ORYX_SETUP_COPY"
+  export ORYX_SETUP_COPY
+  exec bash "$ORYX_SETUP_COPY" "$@"
+fi
+if [ -n "${ORYX_SETUP_COPY:-}" ]; then trap 'rm -f "$ORYX_SETUP_COPY"' EXIT; fi
+SCRIPT_ARGS=("$@")
 
 REPO_URL="${REPO_URL:-https://github.com/Ravnur-Inc/oryx-restream.git}"
 BRANCH="${BRANCH:-main}"
 SRC_DIR="${SRC_DIR:-$HOME/oryx-restream}"
 IMAGE="${IMAGE:-ghcr.io/ravnur-inc/oryx-restream}"  # published image repo to pull
-TAG="${TAG:-latest}"                                # tag to pull (e.g. v3.5.2 to pin)
+TAG="${TAG:-latest}"                                # tag to pull (e.g. 6.0.1 to pin)
 BUILD="${BUILD:-0}"                                 # set to 1 to build locally instead
 LOCAL_IMAGE="oryx-restream:local"                   # tag used for local builds
 NAME="${NAME:-oryx}"
@@ -40,11 +55,20 @@ DATA_DIR="${DATA_DIR:-$HOME/oryx-data}"
 ENV_FILE="${ENV_FILE:-$HOME/.oryx-env}"
 if [ -f "$ENV_FILE" ]; then
   echo "==> Loading deploy config: $ENV_FILE"
+  # Snapshot the caller's exported variables and re-apply them after sourcing, so a
+  # one-off `TAG=6.0.1 ./setup.sh` really does win over TAG= in the file (sourcing
+  # alone would let the file override the command line). Readonly vars are skipped.
+  caller_env="$(export -p | grep -v '^declare -[a-zA-Z]*r')"
   set -a
   # shellcheck disable=SC1090
   . "$ENV_FILE"
   set +a
+  eval "$caller_env"
+  unset caller_env
 fi
+
+# GHCR image tags have no leading "v" (git tag v6.0.1 -> image 6.0.1).
+TAG="${TAG#v}"
 
 # Use sudo for docker only if the daemon isn't reachable as the current user.
 DOCKER="docker"
@@ -79,6 +103,7 @@ ensure_source() {
   if [ -f "./Dockerfile" ] && [ -d "./platform" ]; then
     SRC_DIR="$(pwd)"
     echo "==> Using current repo checkout: $SRC_DIR"
+    update_checkout "$SRC_DIR"
   elif [ -d "$SRC_DIR/.git" ]; then
     echo "==> Updating existing clone: $SRC_DIR"
     git -C "$SRC_DIR" fetch origin "$BRANCH"
@@ -93,9 +118,62 @@ ensure_source() {
   fi
 }
 
+# Bring a checkout we were run from up to date without discarding anything: only a
+# fast-forward, and only when it's clean (tracked files) and on $BRANCH. Otherwise
+# say how stale it is and mark it, because a local build compiles whatever is
+# checked out. If the update changed this script, restart with the new version.
+SOURCE_STALE=0
+update_checkout() {
+  local dir="$1" cur before after behind
+  if ! git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
+    echo "    not a git checkout - using it as-is"
+    return 0
+  fi
+  if ! git -C "$dir" fetch -q origin "$BRANCH"; then
+    echo "WARNING: could not fetch origin/$BRANCH - using the checkout as-is." >&2
+    SOURCE_STALE=1
+    return 0
+  fi
+  cur="$(git -C "$dir" rev-parse --abbrev-ref HEAD)"
+  before="$(git -C "$dir" rev-parse HEAD)"
+  if [ "$cur" = "$BRANCH" ] && [ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ] \
+     && git -C "$dir" merge -q --ff-only "origin/$BRANCH" >/dev/null 2>&1; then
+    after="$(git -C "$dir" rev-parse HEAD)"
+    if [ "$before" = "$after" ]; then
+      echo "    up to date with origin/$BRANCH ($(git -C "$dir" rev-parse --short HEAD))"
+      return 0
+    fi
+    echo "    updated $(git -C "$dir" rev-parse --short "$before") -> $(git -C "$dir" rev-parse --short "$after") (origin/$BRANCH)"
+    if [ -z "${ORYX_SETUP_REEXEC:-}" ] && \
+       ! git -C "$dir" diff --quiet "$before" "$after" -- deploy/azure-vm/setup.sh; then
+      echo "==> setup.sh itself changed - restarting with the updated version"
+      rm -f "${ORYX_SETUP_COPY:-}"
+      cd "$dir"
+      ORYX_SETUP_REEXEC=1 ORYX_SETUP_COPY="" exec bash "$dir/deploy/azure-vm/setup.sh" "${SCRIPT_ARGS[@]}"
+    fi
+    return 0
+  fi
+  behind="$(git -C "$dir" rev-list --count "HEAD..origin/$BRANCH")"
+  if [ "$behind" != "0" ]; then
+    SOURCE_STALE=1
+    echo "WARNING: this checkout is on '$cur', $behind commit(s) behind origin/$BRANCH, and was" >&2
+    echo "         not updated (local changes, another branch, or not a fast-forward)." >&2
+  fi
+}
+
+# Refuse to build a checkout that's known to be behind origin, unless asked to.
+require_fresh_source() {
+  if [ "$SOURCE_STALE" = "1" ] && [ "${ALLOW_STALE_BUILD:-0}" != "1" ]; then
+    echo "ERROR: refusing to build from a stale checkout ($(git rev-parse --short HEAD 2>/dev/null || echo '?'))." >&2
+    echo "       Update it (git pull --ff-only origin $BRANCH), or set ALLOW_STALE_BUILD=1." >&2
+    exit 1
+  fi
+}
+
 # Build the image locally, retrying transient Docker Hub pull timeouts.
 build_image() {
-  echo "==> Building image: $LOCAL_IMAGE"
+  require_fresh_source
+  echo "==> Building image: $LOCAL_IMAGE (source $(git rev-parse --short HEAD 2>/dev/null || echo 'unknown'))"
   local attempt
   for attempt in 1 2 3; do
     if $DOCKER build -t "$LOCAL_IMAGE" -f Dockerfile .; then return 0; fi
@@ -117,14 +195,27 @@ if [ "$BUILD" = "1" ]; then
 else
   PULL_IMAGE="${IMAGE}:${TAG}"
   echo "==> Pulling published image: $PULL_IMAGE"
-  if $DOCKER pull "$PULL_IMAGE"; then
+  pull_log="$(mktemp)"
+  if $DOCKER pull "$PULL_IMAGE" 2>&1 | tee "$pull_log"; then
     RUN_IMAGE="$PULL_IMAGE"
   else
-    echo "    pull failed — the GHCR package may be private (run 'docker login ghcr.io'"
-    echo "    or make it public), or the network is down. Falling back to a local build..."
+    echo "ERROR: could not pull $PULL_IMAGE" >&2
+    if grep -qi 'denied' "$pull_log"; then
+      echo "       'denied' usually means a stale ghcr.io login on this host (the package is" >&2
+      echo "       public): run 'docker logout ghcr.io' and re-run. It can also mean the tag" >&2
+      echo "       doesn't exist - check https://github.com/Ravnur-Inc/oryx-restream/pkgs/container/oryx-restream" >&2
+    fi
+    if [ "$TAG" != "latest" ]; then
+      echo "       Not falling back to a local build: it would not be version $TAG." >&2
+      echo "       Fix the pull, or deploy from source on purpose with BUILD=1." >&2
+      rm -f "$pull_log"
+      exit 1
+    fi
+    echo "WARNING: falling back to a LOCAL BUILD from source - this is not a published image." >&2
     build_image
     RUN_IMAGE="$LOCAL_IMAGE"
   fi
+  rm -f "$pull_log"
 fi
 
 # 3. (Re)create the container.
@@ -204,12 +295,18 @@ $DOCKER builder prune -f >/dev/null 2>&1 || true
 
 # 5. Summary + next steps.
 ip="$(curl -fsS --max-time 4 ifconfig.me 2>/dev/null || echo '<vm-public-ip>')"
+if [ "$RUN_IMAGE" = "$LOCAL_IMAGE" ]; then
+  image_desc="local build of $(git rev-parse --short HEAD 2>/dev/null || echo 'unknown source')"
+else
+  image_desc="version $($DOCKER image inspect "$RUN_IMAGE" \
+    --format '{{index .Config.Labels "org.opencontainers.image.version"}}' 2>/dev/null || echo '?')"
+fi
 echo
 echo "================================================================"
 $DOCKER ps --filter "name=$NAME"
 echo "----------------------------------------------------------------"
 echo "Mgmt UI:  https://${ip}/mgmt   (accept the self-signed cert)"
-echo "Image:    ${RUN_IMAGE}"
+echo "Image:    ${RUN_IMAGE}  (${image_desc})"
 echo "Logs:     ${DOCKER} logs -f ${NAME}"
 echo "Data:     ${DATA_DIR}  (config/redis/password persist here)"
 echo
