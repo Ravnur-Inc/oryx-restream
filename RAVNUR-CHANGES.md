@@ -1459,3 +1459,41 @@ once; dirty+stale `BUILD=1` refused (local edit preserved), with the override
 working; pinned-tag `denied` aborts without touching the container; `latest`
 falls back loudly; another branch is left alone; no temp files left. The same
 harness against the previous script fails 22/32, reproducing the incident.
+
+### 2026-12-03 — Security: clear all open Dependabot alerts (UI npm + docs-site pip)
+
+**Before:** 65 open Dependabot alerts on `main`: 64 in `ui/package-lock.json`, 1 in
+`docs-site/requirements.txt`. 2 critical (`shell-quote`, `cross-spawn`) and 24+ high.
+`npm audit` reported 22 advisories. None are in the Go module.
+
+**Removed: 9 unused UI dependencies.** These were upstream leftovers with zero
+imports anywhere in the repo (checked `ui/src`, configs, Makefile and HTML):
+`minimatch`, `moment`, `shell-quote`, `semver`, `ejs`, `file-saver`,
+`country-flag-icons`, `recharts`, `web-vitals`. Removing them dropped 44 packages
+and cleared their alerts without needing major upgrades.
+
+**Major upgrades (the old lines have no patched release):**
+- `i18next` 21 → 27 and `react-i18next` 11 → 18. Usage is a plain `init` with
+  bundled resources plus `t()` in 3 components. There are no plural keys, which
+  are the main breaking area between 21 and 27.
+- `react-router-dom` 6 → 7.18.7. 6.x has no fix for the open-redirect
+  (`<Link>`/`useNavigate`) and `matchPath` ReDoS advisories. The app uses only
+  declarative routing (`BrowserRouter`/`Routes`/`Route`/`Outlet`/`NavLink` + hooks),
+  and every navigation target is absolute, so v7's relative-splat-path change
+  doesn't apply.
+
+**In-range fixes:** `npm audit fix` updated axios 1.21.1, vite 6.4.6, vitest 4.1.12,
+postcss 8.5.34 and transitive cross-spawn, follow-redirects, form-data, js-yaml,
+brace-expansion, ws, nanoid and others. The `package.json` floors for axios, vite,
+postcss and vitest now point at the patched versions.
+
+**docs-site:** `mkdocs-material` 9.5.39 → 9.8.2. `mkdocs build --strict` is clean.
+
+**Verification:**
+- `npm audit`: 0. `npm test` (eslint + vitest): 26/26. `vite build` OK.
+- Headless Chromium compared the published `6.0.1` image with an image built from
+  this change, both fresh containers. It covered the Setup page (en/zh), the root
+  redirect, first-run setup through the form (token issued), and every signed-in
+  route: ingest, channels, destinations, users, system, `monitor/:name`,
+  forbidden, and the unknown-route fallback. URLs, visible text and navigation
+  were identical apart from the live CPU-load reading. 0 page or console errors.
