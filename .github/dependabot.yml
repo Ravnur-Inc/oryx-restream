@@ -28,11 +28,11 @@ updates:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
 
-  # Platform Go module. Dependencies are vendored (platform/vendor), so
-  # Dependabot must update vendor/ in the same PR.
+  # Platform Go module. Dependencies are vendored (platform/vendor); Dependabot
+  # detects that automatically for gomod and updates vendor/ in the same PR.
+  # (There is no `vendor:` option for gomod - adding it fails config parsing.)
   - package-ecosystem: gomod
     directory: /platform
-    vendor: true
     schedule:
       interval: weekly
       day: monday
