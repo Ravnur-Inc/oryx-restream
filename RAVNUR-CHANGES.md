@@ -1402,3 +1402,60 @@ use TLS.
 **Release.** Publish as a new immutable tag (e.g. `v6.0.1`). Deploy with
 `TAG=6.0.1` rather than `latest`, run the verification in `deploy/azure-vm/README.md`
 → "TLS policy", then re-run the Aikido scan.
+
+**Deployed 2026-12-03:** `ghcr.io/ravnur-inc/oryx-restream:6.0.1` on the mecknc VM.
+Public sslscan confirmed TLS 1.0/1.1 disabled and TLS 1.2 limited to the three
+ECDHE-ECDSA AEAD suites. Restreaming confirmed working.
+
+### 2026-12-03 — Fix: `setup.sh` could silently deploy stale code instead of the requested image
+
+**Incident.** Deploying v6.0.1 with `cd ~/oryx-restream && TAG=6.0.1
+./deploy/azure-vm/setup.sh` left production on the old TLS behaviour. The container
+was running `oryx-restream:local`, built on the VM from a checkout one commit behind
+the fix. Three defects combined:
+1. **No update when run from the clone.** `ensure_source` updated the clone only when
+   run from *outside* it. The documented re-run (`cd ~/oryx-restream && ./setup.sh`)
+   took the "Using current repo checkout" branch, which uses the tree as-is.
+2. **Silent fallback on a pinned tag.** `docker pull` failed with `denied`, caused by
+   a stale `ghcr.io` login on the VM; the package is public. The script then built
+   locally from that stale tree and deployed it, even though a specific `TAG` had
+   been requested. This probably affected earlier "pull latest" deploys too.
+3. **Env file beat the command line.** `~/.oryx-env` was sourced *after* the
+   defaults, so `TAG=`/`BUILD=` in the file overrode a one-off `TAG=6.0.1 ./setup.sh`.
+   That contradicts the README and `oryx-env.example`. It didn't bite this time
+   (the file sets neither).
+
+**Changed — deploy/azure-vm/setup.sh:**
+- When run from inside the clone, it fetches and fast-forwards to `origin/$BRANCH`,
+  but only when the tree is clean (tracked files) and on `$BRANCH`. It never
+  resets or discards anything. Otherwise it warns how many commits behind it is.
+- If the update changed `setup.sh`, it re-execs the new version once (guarded by
+  `ORYX_SETUP_REEXEC`).
+- The script now runs from a private temp copy of itself, because bash reads
+  scripts incrementally and a git update rewriting the running file could corrupt
+  the run. This also protects the existing `reset --hard` branch. It's skipped for
+  `curl | bash`.
+- Local builds (`BUILD=1` or fallback) are refused when the checkout is known to be
+  stale. `ALLOW_STALE_BUILD=1` overrides.
+- A failed pull with a pinned `TAG` is now a hard error and leaves the running
+  container untouched. Only `TAG=latest` still falls back to a local build, with
+  a loud warning. A `denied` error prints the `docker logout ghcr.io` hint.
+- Caller-exported variables are re-applied after sourcing `~/.oryx-env` (readonly
+  ones excepted), so the command line wins as documented.
+- A leading `v` in `TAG` is stripped (`v6.0.1` → `6.0.1`); GHCR tags have no `v`.
+- The summary shows the image version label, or `local build of <commit>`.
+
+**Docs — deploy/azure-vm/README.md:** `TAG=6.0.1` examples (were `v3.5.2`/`vX.Y.Z`,
+which don't exist on GHCR). Documents the update-from-clone behaviour, pull-failure
+behaviour, the `denied` → `docker logout ghcr.io` fix, and the
+`docker inspect oryx --format '{{.Config.Image}}'` check. Replaced the stale
+"private package" note.
+
+**Verification:** `bash -n` clean; shellcheck 0.10.0 `-S style` clean (as before).
+A behavioural harness ran the real script in a container against a local origin
+repo, a VM clone and a stub `docker`. 32/32 checks pass across 8 scenarios:
+fast-forward; shell `TAG` beats the file; `v` stripped; self-update re-exec runs
+once; dirty+stale `BUILD=1` refused (local edit preserved), with the override
+working; pinned-tag `denied` aborts without touching the container; `latest`
+falls back loudly; another branch is left alone; no temp files left. The same
+harness against the previous script fails 22/32, reproducing the incident.
