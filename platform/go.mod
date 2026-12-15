@@ -2,6 +2,11 @@ module platform
 
 go 1.18
 
+// Enable hybrid post-quantum TLS key exchange (X25519MLKEM768). The go 1.18
+// line above otherwise keeps Go's pre-1.24 default tlsmlkem=0, which drops
+// ML-KEM from the default curve preferences. See RAVNUR-CHANGES.md 2026-12-15.
+godebug tlsmlkem=1
+
 require (
 	github.com/go-redis/redis/v8 v8.11.5
 	github.com/golang-jwt/jwt/v4 v4.5.2

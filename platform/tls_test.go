@@ -131,6 +131,14 @@ func startHardenedServer(t *testing.T, cm *CertManager) string {
 // suite Go implements, secure or not.
 func startPermissiveServer(t *testing.T, c *tlsTestCert) string {
 	t.Helper()
+	return startPermissiveServerCurves(t, c, nil)
+}
+
+// startPermissiveServerCurves is startPermissiveServer with explicit server
+// key-exchange groups. An explicit list bypasses the GODEBUG tlsmlkem default,
+// so it is the positive control for the post-quantum tests.
+func startPermissiveServerCurves(t *testing.T, c *tlsTestCert, curves []tls.CurveID) string {
+	t.Helper()
 	var all []uint16
 	for _, s := range tls.CipherSuites() {
 		all = append(all, s.ID)
@@ -139,9 +147,10 @@ func startPermissiveServer(t *testing.T, c *tlsTestCert) string {
 		all = append(all, s.ID)
 	}
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
-		Certificates: []tls.Certificate{c.cert},
-		MinVersion:   tls.VersionTLS10,
-		CipherSuites: all,
+		Certificates:     []tls.Certificate{c.cert},
+		MinVersion:       tls.VersionTLS10,
+		CipherSuites:     all,
+		CurvePreferences: curves,
 	})
 	if err != nil {
 		t.Fatalf("listen permissive: %v", err)
@@ -170,12 +179,19 @@ func newHardenedCertManager(c *tlsTestCert) *CertManager {
 }
 
 func tlsHandshake(addr string, pool *x509.CertPool, minV, maxV uint16, suites []uint16) (tls.ConnectionState, error) {
+	return tlsHandshakeCurves(addr, pool, minV, maxV, suites, nil)
+}
+
+// tlsHandshakeCurves is tlsHandshake with explicit client key-exchange groups
+// (nil = Go's client defaults).
+func tlsHandshakeCurves(addr string, pool *x509.CertPool, minV, maxV uint16, suites []uint16, curves []tls.CurveID) (tls.ConnectionState, error) {
 	cfg := &tls.Config{
-		RootCAs:      pool,
-		ServerName:   "localhost",
-		MinVersion:   minV,
-		MaxVersion:   maxV,
-		CipherSuites: suites,
+		RootCAs:          pool,
+		ServerName:       "localhost",
+		MinVersion:       minV,
+		MaxVersion:       maxV,
+		CipherSuites:     suites,
+		CurvePreferences: curves,
 	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	conn, err := tls.DialWithDialer(dialer, "tcp", addr, cfg)
@@ -209,7 +225,12 @@ func expectRejected(t *testing.T, c *tlsTestCert, hardened, permissive string, m
 
 func expectAccepted(t *testing.T, c *tlsTestCert, hardened string, minV, maxV uint16, suites []uint16) tls.ConnectionState {
 	t.Helper()
-	st, err := tlsHandshake(hardened, c.pool, minV, maxV, suites)
+	return expectAcceptedCurves(t, c, hardened, minV, maxV, suites, nil)
+}
+
+func expectAcceptedCurves(t *testing.T, c *tlsTestCert, hardened string, minV, maxV uint16, suites []uint16, curves []tls.CurveID) tls.ConnectionState {
+	t.Helper()
+	st, err := tlsHandshakeCurves(hardened, c.pool, minV, maxV, suites, curves)
 	if err != nil {
 		t.Fatalf("hardened server rejected a supported handshake: %v", err)
 	}
@@ -485,10 +506,94 @@ func TestHTTPSTLS_CertificateReloadKeepsPolicy(t *testing.T) {
 		t.Fatalf("want RSA cert after reload")
 	}
 	expectAccepted(t, rsaCert, hardened, tls.VersionTLS13, tls.VersionTLS13, nil)
+	// The renewed certificate is also served with post-quantum key exchange.
+	st = expectAcceptedCurves(t, rsaCert, hardened, tls.VersionTLS13, tls.VersionTLS13, nil,
+		[]tls.CurveID{tls.X25519MLKEM768})
+	if st.CurveID != tls.X25519MLKEM768 {
+		t.Fatalf("after reload negotiated %v, want X25519MLKEM768", st.CurveID)
+	}
 
 	permissive := startPermissiveServer(t, rsaCert)
 	expectRejected(t, rsaCert, hardened, permissive, tls.VersionTLS10, tls.VersionTLS11,
 		suitesForCert(rsaCert, cbcSHA1Suites))
 	expectRejected(t, rsaCert, hardened, permissive, tls.VersionTLS12, tls.VersionTLS12,
 		[]uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA})
+}
+
+// TestHTTPSTLS_DefaultCurvePreferences guards the design choice in tls.go: the
+// listener uses Go's default key-exchange groups (which include ML-KEM via
+// `godebug tlsmlkem=1` in go.mod) instead of a pinned list.
+func TestHTTPSTLS_DefaultCurvePreferences(t *testing.T) {
+	if cfg := newHTTPSTLSConfig(nil); cfg.CurvePreferences != nil {
+		t.Fatalf("CurvePreferences = %v, want nil (Go defaults)", cfg.CurvePreferences)
+	}
+}
+
+// TestHTTPSTLS_PostQuantumKeyExchange is the regression test for the Aikido
+// finding: a TLS 1.3 client offering only the hybrid X25519MLKEM768 group got
+// handshake_failure (alert 40) because the go 1.18 line in go.mod kept
+// GODEBUG tlsmlkem=0. A permissive server with an explicit X25519MLKEM768 list
+// must accept the same client first, so a failure points at the server's
+// defaults, never at the test client.
+func TestHTTPSTLS_PostQuantumKeyExchange(t *testing.T) {
+	pqOnly := []tls.CurveID{tls.X25519MLKEM768}
+	forEachCert(t, func(t *testing.T, c *tlsTestCert) {
+		hardened := startHardenedServer(t, newHardenedCertManager(c))
+		permissive := startPermissiveServerCurves(t, c, pqOnly)
+
+		t.Run("PQOnlyClient", func(t *testing.T) {
+			st, err := tlsHandshakeCurves(permissive, c.pool, tls.VersionTLS13, tls.VersionTLS13, nil, pqOnly)
+			if err != nil {
+				t.Fatalf("control: client must be able to negotiate X25519MLKEM768; got %v", err)
+			}
+			if st.CurveID != tls.X25519MLKEM768 {
+				t.Fatalf("control negotiated %v, want X25519MLKEM768", st.CurveID)
+			}
+			st = expectAcceptedCurves(t, c, hardened, tls.VersionTLS13, tls.VersionTLS13, nil, pqOnly)
+			if st.CurveID != tls.X25519MLKEM768 {
+				t.Fatalf("negotiated %v, want X25519MLKEM768", st.CurveID)
+			}
+			t.Logf("negotiated %v / %v / %v", tls.VersionName(st.Version), tls.CipherSuiteName(st.CipherSuite), st.CurveID)
+		})
+
+		// A modern client offers several groups. Hybrid PQ must win when both
+		// sides support it.
+		t.Run("PQPreferredOverClassical", func(t *testing.T) {
+			st := expectAcceptedCurves(t, c, hardened, tls.VersionTLS13, tls.VersionTLS13, nil,
+				[]tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256})
+			if st.CurveID != tls.X25519MLKEM768 {
+				t.Fatalf("negotiated %v, want X25519MLKEM768", st.CurveID)
+			}
+		})
+	})
+}
+
+// TestHTTPSTLS_ClassicalKeyExchange checks that enabling ML-KEM does not break
+// classical clients: every classical group still works on TLS 1.3 and TLS 1.2,
+// and TLS 1.2 (which has no ML-KEM) falls back to a classical group under the
+// AEAD-only suite policy.
+func TestHTTPSTLS_ClassicalKeyExchange(t *testing.T) {
+	forEachCert(t, func(t *testing.T, c *tlsTestCert) {
+		hardened := startHardenedServer(t, newHardenedCertManager(c))
+		for _, v := range []uint16{tls.VersionTLS13, tls.VersionTLS12} {
+			for _, curve := range []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384} {
+				v, curve := v, curve
+				t.Run(tls.VersionName(v)+"/"+curve.String(), func(t *testing.T) {
+					st := expectAcceptedCurves(t, c, hardened, v, v, nil, []tls.CurveID{curve})
+					if st.Version != v || st.CurveID != curve {
+						t.Fatalf("negotiated %v / %v, want %v / %v",
+							tls.VersionName(st.Version), st.CurveID, tls.VersionName(v), curve)
+					}
+				})
+			}
+		}
+
+		t.Run("TLS1.2ClientOfferingPQFallsBack", func(t *testing.T) {
+			st := expectAcceptedCurves(t, c, hardened, tls.VersionTLS12, tls.VersionTLS12, nil,
+				[]tls.CurveID{tls.X25519MLKEM768, tls.X25519})
+			if st.CurveID != tls.X25519 {
+				t.Fatalf("negotiated %v, want X25519", st.CurveID)
+			}
+		})
+	})
 }
