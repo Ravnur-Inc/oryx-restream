@@ -330,6 +330,7 @@ on the Go version or Go's defaults:
 | SSL 2.0 / SSL 3.0 / TLS 1.0 / TLS 1.1 | rejected |
 | TLS 1.2 | ECDHE + AEAD only: AES-128/256-GCM, ChaCha20-Poly1305 (ECDSA and RSA certs) |
 | TLS 1.3 | enabled (Go's fixed AEAD suite set) |
+| Key exchange | TLS 1.3: hybrid post-quantum `X25519MLKEM768` preferred (6.0.3+), then X25519, P-256, P-384. TLS 1.2: classical ECDHE only |
 
 CBC, SHA-1 MAC, static-RSA key exchange, RC4 and 3DES suites are all refused. The
 policy applies to every certificate (self-signed, certbot-renewed, or manually
@@ -365,6 +366,17 @@ Expected: SSLv2, SSLv3, TLSv1.0 and TLSv1.1 `disabled`. TLSv1.2 lists only
 `ECDHE-ECDSA-CHACHA20-POLY1305` with an ECDSA cert (the `ECDHE-RSA-` equivalents with
 an RSA cert). TLSv1.3 lists `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384` and
 `TLS_CHACHA20_POLY1305_SHA256`.
+
+Post-quantum key exchange (6.0.3+). The VM's Ubuntu OpenSSL 3.0 can't offer ML-KEM,
+so run OpenSSL 3.5+ from a throwaway container:
+```bash
+docker run --rm alpine:3.22 sh -c 'apk add -q openssl && echo |
+  openssl s_client -connect mecknc.restreamer.ravnur.com:443 -tls1_3 -groups X25519MLKEM768 2>&1 |
+  grep -E "Negotiated TLS1.3 group|alert"'
+```
+Expected: `Negotiated TLS1.3 group: X25519MLKEM768`. Alert 40 (`handshake failure`)
+means the image predates 6.0.3 or `godebug tlsmlkem=1` was dropped from
+`platform/go.mod` (see RAVNUR-CHANGES.md, 2026-12-15).
 
 The same policy is enforced in CI and in every image build by the
 `TestHTTPSTLS_*` tests in `platform/tls_test.go`.

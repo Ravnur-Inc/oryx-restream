@@ -1530,3 +1530,100 @@ security PRs were raised):
 
 **Verification:** the config validates against the SchemaStore `dependabot-2.0`
 JSON schema.
+
+### 2026-12-15 — Security: enable post-quantum TLS key exchange (X25519MLKEM768) (Aikido finding)
+
+**Finding (Aikido).** The mgmt HTTPS listener (`mecknc.restreamer.ravnur.com:443`, host
+443 → container 2443) on `ghcr.io/ravnur-inc/oryx-restream:6.0.2` doesn't support hybrid
+post-quantum key exchange. A TLS 1.3 client that offers only `X25519MLKEM768` gets
+alert 40 (`handshake_failure`); TLS 1.3 with classical X25519 succeeds.
+
+**Root cause (confirmed).** Go 1.27.4 supports ML-KEM, and `platform/tls.go` sets no
+`CurvePreferences`, so the key-exchange groups come from Go's defaults. For the main
+module, Go derives the default GODEBUG settings from the `go` line in
+`platform/go.mod`, which is `go 1.18`. That keeps pre-Go-1.24 behaviour:
+`tlsmlkem=0` removes `X25519MLKEM768` from the default curve list. There is no
+`GODEBUG` in the Dockerfile or deploy files, and no `//go:debug` in the source.
+- Before: `cd platform && go list -mod=vendor -f '{{.DefaultGODEBUG}}' .` →
+  `...,tls10server=1,tls3des=1,tlsmlkem=0,tlsrsakex=1,tlssecpmlkem=0,tlssha1=1,...`
+- After: same command → `...,tlsmlkem=1,tlssecpmlkem=0,...`. Every other setting is
+  unchanged.
+
+**Changed.**
+- **platform/go.mod:** added `godebug tlsmlkem=1` below `go 1.18`, with a comment. This is
+  a targeted override (supported since Go 1.23 regardless of the `go` line). It changes only
+  this one default. `vendor/modules.txt` is unaffected: `-mod=vendor` builds stay consistent.
+- **platform/tls.go:** comment only. `CurvePreferences` stays unset on purpose: Go's
+  defaults are now `X25519MLKEM768` (TLS 1.3 only), then X25519, P-256 and P-384. Pinning a list
+  would freeze it and lose groups that later Go releases add.
+- **deploy/azure-vm/README.md:** key-exchange row in the TLS policy table, and a
+  post-quantum check using OpenSSL 3.5 in a throwaway container (the VM's OpenSSL 3.0
+  can't offer ML-KEM).
+- **Not changed:** `tlssecpmlkem` (SecP256r1MLKEM768 / SecP384r1MLKEM1024). It isn't part of the
+  finding and can be enabled later the same way.
+
+**Preserved hardening.** `MinVersion` TLS 1.2, the AEAD-only TLS 1.2 suite allow-list,
+TLS 1.3 enabled, certificate handling via `GetCertificate`. No changes to certificates,
+Ubuntu, OpenSSL or the reverse proxy.
+
+**Tests — platform/tls_test.go (+3 tests, 1 extended).**
+- `TestHTTPSTLS_PostQuantumKeyExchange` (RSA + ECDSA): a TLS 1.3 client offering only
+  `X25519MLKEM768` must negotiate it, which is the exact Aikido case. A positive control
+  (a permissive server with an explicit `X25519MLKEM768` list) must accept the same
+  client first. A client offering PQ plus classical groups must get PQ.
+- `TestHTTPSTLS_ClassicalKeyExchange` (RSA + ECDSA): X25519, P-256 and P-384 each negotiate
+  on TLS 1.3 and TLS 1.2, under the approved AEAD suites. A TLS 1.2 client listing
+  `X25519MLKEM768` first falls back to X25519 (ML-KEM is TLS 1.3-only).
+- `TestHTTPSTLS_DefaultCurvePreferences`: `newHTTPSTLSConfig` must leave `CurvePreferences` nil.
+- `TestHTTPSTLS_CertificateReloadKeepsPolicy`: after the ECDSA → RSA hot reload (the
+  certbot renewal / manual upload path), an ML-KEM-only TLS 1.3 handshake succeeds.
+- These run in the existing CI step `-run 'TestHTTPSTLS'` and in the Dockerfile's in-build TLS gate.
+
+**Verification (local, 2026-12-15, `golang:1.27.4` linux/amd64):**
+- `go test -mod=vendor -count=1 -v -run TestHTTPSTLS .`: all 12 tests PASS. `go test ./...`
+  (platform) PASS. gofmt clean on changed files. `go vet` shows only the existing
+  `lostcancel` warning in `service.go`.
+- **Negative check:** with `GODEBUG=tlsmlkem=0` (= the 6.0.2 default), the PQ tests and the
+  reload test FAIL with `remote error: tls: handshake failure`, while the control passes.
+  This reproduces alert 40, so the tests detect the regression.
+- **Docker image** built from a clean LF `git archive` (the in-build TLS gate passed) and
+  run on an isolated network with a fresh volume. The self-signed ECDSA certificate
+  was created at first boot. Probed with OpenSSL 3.5.10 (alpine 3.22):
+  - TLS 1.3 `-groups X25519MLKEM768` → `Negotiated TLS1.3 group: X25519MLKEM768`,
+    TLS_AES_128_GCM_SHA256.
+  - TLS 1.3 with OpenSSL's default groups → X25519MLKEM768 (PQ preferred).
+  - TLS 1.3 X25519 / P-256 / P-384 → each negotiated.
+  - TLS 1.2 X25519 or P-256 → `ECDHE-ECDSA-AES128-GCM-SHA256`. TLS 1.2 offering
+    X25519MLKEM768:X25519:P-256 → X25519.
+  - TLS 1.0 / 1.1 (client at `@SECLEVEL=0`) → alert 70 (protocol version).
+    `ECDHE-ECDSA-AES128-SHA` and static-RSA `AES128-GCM-SHA256` on TLS 1.2 → alert 40.
+  - Shipped binary (after `upx -d`): `go version -m` → `go1.27.4`, `DefaultGODEBUG` contains
+    `tlsmlkem=1`.
+- Not verified locally: the real host's Let's Encrypt certificate and certbot renewal
+  (the code path is covered by the reload test and is unchanged), and the Aikido rescan.
+
+**Evaluation: raising the `go` line in platform/go.mod (deferred, separate change).**
+The vendor tree stays consistent at every candidate line, but the change is not trivial:
+- `go 1.21`–`go 1.24`: `go test` fails at vet's stdversion check
+  (`tls.X25519MLKEM768 requires go1.24`, `ConnectionState.CurveID requires go1.25`).
+  `go 1.25`+ is the minimum that keeps the current tests building.
+- `go 1.27` passes `go test` but flips about 27 other defaults. The ones relevant here:
+  - `httpmuxgo121`: Go 1.22 ServeMux pattern semantics for every mgmt API route.
+  - `httplaxcontentlength`, `httpservecontentkeepheaders` and `httpservecontentmaxranges`.
+  - `tlssha1=0`: SHA-1 signatures in TLS 1.2.
+  - `tlssecpmlkem=1`.
+  - The x509 group (`x509usepolicies`, `x509negativeserial`, `x509rsacrt`, `x509sha256skid`), which
+    affects certificate parsing of uploaded and certbot certs.
+  - `urlstrictcolons` and `urlmaxqueryparams`, `rsa1024min`, `panicnil`, `randseednop`,
+    `asynctimerchan` and the container-aware GOMAXPROCS settings.
+  - Go 1.22 per-iteration loop variables.
+- Recommendation: do it as its own PR to `go 1.27` (and drop the `godebug` line then),
+  gated on the full `make test` plus a smoke test of the mgmt UI/API, sign-in and cert upload.
+
+**Rollback.** Redeploy `TAG=6.0.2`. No data or config migration is involved. This only
+removes the PQ group again.
+
+**Release.** `v6.0.3` → `ghcr.io/ravnur-inc/oryx-restream:6.0.3`. Deploy with
+`BUILD=0 TAG=6.0.3 ./deploy/azure-vm/setup.sh`, then check
+`openssl s_client -connect mecknc.restreamer.ravnur.com:443 -tls1_3 -groups X25519MLKEM768`
+(OpenSSL 3.5+) and re-run the Aikido scan.

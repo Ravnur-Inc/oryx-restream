@@ -37,6 +37,14 @@ var httpsCipherSuites = []uint16{
 // renewal, manual SSL upload, self-signed generation) swap the certificate
 // without ever rebuilding this config. Anyone adding GetConfigForClient later
 // must return a config derived from this one, or the policy is bypassed.
+//
+// CurvePreferences is deliberately left unset, so the key-exchange groups are
+// Go's defaults. With `godebug tlsmlkem=1` in go.mod that list starts with the
+// hybrid post-quantum X25519MLKEM768 (TLS 1.3 only), then X25519, P-256 and
+// P-384 for classical clients. Do not pin a list here: it would freeze the groups
+// and lose whatever later Go releases add. Without that godebug line, the go 1.18
+// line in go.mod keeps tlsmlkem=0, and PQ-only clients get handshake_failure
+// (alert 40). TestHTTPSTLS_PostQuantumKeyExchange guards this.
 func newHTTPSTLSConfig(getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)) *tls.Config {
 	return &tls.Config{
 		MinVersion:     tls.VersionTLS12,
